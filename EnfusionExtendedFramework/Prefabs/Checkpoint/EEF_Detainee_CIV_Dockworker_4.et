@@ -3,6 +3,16 @@ SCR_ChimeraCharacter : "{472F2B06FF9BF37D}Prefabs/Characters/Factions/CIV/Dockwo
  components {
   ActionsManagerComponent "{520EA1D2F659CE02}" {
    additionalActions {
+    EEF_DetaineeLoadAction "{EEF0C0DE000A100B}" {
+     ParentContextList {
+      "Head"
+     }
+     UIInfo SCR_ActionUIInfo "{EEF0C0DE000A200B}" {
+      Name "Get in the truck"
+      m_sIconName "use"
+     }
+     "Sort Priority" 0
+    }
     EEF_DetaineeRecruitAction "{EEF0C0DE000A1009}" {
      ParentContextList {
       "Head"

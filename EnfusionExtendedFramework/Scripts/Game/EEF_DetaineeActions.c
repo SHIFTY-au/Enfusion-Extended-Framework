@@ -7,6 +7,8 @@
 //   - EEF_DetaineeDropAction        remove from the squad and delete the unit
 //   - EEF_DetaineeSitAction         stand up / sit down
 //   - EEF_DetaineeRoadsideAction    send back to the sitting spot beside the road
+//   - EEF_DetaineeLoadAction        walk to the checkpoint's detainee transport and get in the back
+//                                   (only shown when the checkpoint has a transport set)
 // They are added to the crew character prefab (see Prefabs/Checkpoint/EEF_Detainee_US_Driver.et). The
 // checkpoint ignores them unless that character is a detained crew member.
 // ============================================================
@@ -116,6 +118,44 @@ class EEF_DetaineeDropAction : EEF_DetaineeAction
 	override bool GetActionNameScript(out string outName)
 	{
 		outName = "Drop unit";
+		return true;
+	}
+}
+
+class EEF_DetaineeLoadAction : EEF_DetaineeAction
+{
+	override protected int GetCommand()
+	{
+		return EEF_CheckpointComponent.CREW_COMMAND_LOAD;
+	}
+
+	override bool GetActionNameScript(out string outName)
+	{
+		outName = "Get in the truck";
+		return true;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	override bool CanBeShownScript(IEntity user)
+	{
+		if (!super.CanBeShownScript(user))
+			return false;
+
+		// Only where a checkpoint has a detainee transport in the world.
+		return EEF_CheckpointComponent.FindDetaineeTransport() != null;
+	}
+
+	//------------------------------------------------------------------------------------------------
+	override bool CanBePerformedScript(IEntity user)
+	{
+		if (!CanBeShownScript(user))
+			return false;
+
+		if (EEF_CheckpointComponent.CountFreeBackSeats(EEF_CheckpointComponent.FindDetaineeTransport()) < 1)
+		{
+			SetCannotPerformReason("Truck is full");
+			return false;
+		}
 		return true;
 	}
 }
