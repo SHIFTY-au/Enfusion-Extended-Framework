@@ -7198,6 +7198,14 @@ class EEF_CheckpointComponent : ScriptComponent
 				SCR_EntityHelper.DeleteEntityAndChildren(crewMember);
 		}
 
+		// Never delete a car with a player in it (deleting it took the player with it): the checkpoint lets go of
+		// the car instead and it stays in the world.
+		if (state.m_Vehicle && HasPlayerInVehicle(state.m_Vehicle))
+		{
+			DebugLog("A player is in this car - it is left in the world instead of being removed.");
+			state.m_Vehicle = null;
+		}
+
 		if (state.m_Vehicle)
 			SCR_EntityHelper.DeleteEntityAndChildren(state.m_Vehicle);
 
@@ -7206,6 +7214,43 @@ class EEF_CheckpointComponent : ScriptComponent
 
 		state.m_Vehicle = null;
 		state.m_OccupantGroup = null;
+	}
+
+	//! True if any seat of the vehicle (including seats on attached parts) holds a player-controlled character.
+	protected bool HasPlayerInVehicle(IEntity vehicle)
+	{
+		if (!vehicle)
+			return false;
+
+		PlayerManager playerManager = GetGame().GetPlayerManager();
+		array<BaseCompartmentSlot> slots = {};
+
+		SCR_BaseCompartmentManagerComponent compMgr = SCR_BaseCompartmentManagerComponent.Cast(vehicle.FindComponent(SCR_BaseCompartmentManagerComponent));
+		if (compMgr)
+			compMgr.GetCompartments(slots);
+
+		IEntity child = vehicle.GetChildren();
+		while (child)
+		{
+			SCR_BaseCompartmentManagerComponent childMgr = SCR_BaseCompartmentManagerComponent.Cast(child.FindComponent(SCR_BaseCompartmentManagerComponent));
+			if (childMgr)
+			{
+				array<BaseCompartmentSlot> childSlots = {};
+				childMgr.GetCompartments(childSlots);
+				slots.InsertAll(childSlots);
+			}
+			child = child.GetSibling();
+		}
+
+		foreach (BaseCompartmentSlot slot : slots)
+		{
+			IEntity occupant;
+			if (slot)
+				occupant = slot.GetOccupant();
+			if (occupant && playerManager.GetPlayerIdFromControlledEntity(occupant) > 0)
+				return true;
+		}
+		return false;
 	}
 
 	//! True if the character is in one of the vehicle's seats or sits anywhere under it in the entity hierarchy.
