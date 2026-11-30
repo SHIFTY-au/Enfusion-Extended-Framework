@@ -112,6 +112,8 @@ class EEF_CheckpointVehicleState
 	ref array<IEntity> m_aCrew = {};					//! Crew characters that got out of the car
 	ref array<IEntity> m_aRecruited = {};			//! Crew a player recruited with the vanilla commanding menu (their AI is switched back on)
 	bool m_bPlayerClaimed;							//! True once a player got into or moved the parked car: its bay is freed and the car is never deleted
+	float m_fNextHostileRoll;						//! Detainee transport: world time (s) of the next hostile roll while the crew wait or walk to the truck (0 = not scheduled)
+	float m_fAllLoadedTime = -1;					//! Detainee transport: world time (s) the last crew member was loaded (or died); -1 = someone is still waiting
 	bool m_bHeld;									//! True while halted in place by taking the physics body out of dynamic simulation (SimulationState.COLLISION) with the drive order still live - never cleared/re-issued, so release just re-enters simulation, not a replan from a dead stop (#23 fix, notes section 13c)
 
 	void EEF_CheckpointVehicleState(IEntity vehicle, SCR_AIGroup group, float spawnTime, bool hasContraband)
@@ -141,6 +143,23 @@ class EEF_CheckpointVehicleState
 		m_bPlayerClaimed = false;
 		m_iRoute = 0;
 	}
+}
+
+// ============================================================
+// One detainee walking to the detainee transport: their own one-man group (so they can be given their own
+// move waypoint), the back seat reserved for them, and how far the boarding has got. Plain data.
+// ============================================================
+class EEF_DetaineeLoad
+{
+	IEntity m_Character;
+	EEF_CheckpointVehicleState m_State;
+	SCR_AIGroup m_Group;
+	BaseCompartmentSlot m_Slot;
+	float m_fStartTime;
+	float m_fGetInTime = -1;		//! World time (s) the get-in order was given; -1 = still walking
+	int m_iGetInTries;
+	int m_iWalkRetries;			//! Times the walk to the truck was re-issued because the unit got stuck
+	int m_iTickGen;				//! Bumped on each re-issue so an older pending tick for this unit stops
 }
 
 // ============================================================
@@ -420,6 +439,12 @@ class EEF_CheckpointComponent : ScriptComponent
 	[Attribute("", UIWidgets.Object, "Contraband: item prefabs to pick from (one random pick per item). Leave EMPTY to use the built-in vanilla list of rifles, pistols, magazines, grenades, mines and C4.", category: "Contraband")]
 	protected ref array<ref EEF_CheckpointPrefabEntry> m_aContrabandPrefabs;
 
+	[Attribute("", UIWidgets.EditBox, "Detainee transport: name of a vehicle in the world (e.g. a Ural transport) that detainees are loaded into. Detained crews get out and sit; a player looks at one and uses 'Get in the truck' to send them to it. Only the back seats are used: the cargo seats on an attached cargo body (a Ural's bed), or every cargo seat if it has none. Contraband cars only spawn while the back has room for their crew on top of everyone already detained or waiting. Leave EMPTY for the old behaviour (detainees sit at the roadside until removed). To stop players driving it, tick Is Locked on the vehicle's SCR_BaseLockComponent: that locks the driver and cab seats for players only.", category: "Detainee transport")]
+	protected string m_sTransportVehicleName;
+
+	[Attribute("15.0", UIWidgets.EditBox, "Detainee transport: seconds between hostile rolls while a contraband crew is out of their car and not yet in the truck (sitting or walking to it). Uses the detained hostile chance. 0 = no rolls after they get out.", category: "Detainee transport")]
+	protected float m_fDetaineeHostileInterval;
+
 	protected int m_iContrabandItemsMin = 1;
 
 	protected int m_iContrabandItemsMax = 3;
@@ -444,6 +469,11 @@ class EEF_CheckpointComponent : ScriptComponent
 
 	//! Every active checkpoint on the server, so the Clear action can find the checkpoint a vehicle belongs to.
 	protected static ref array<EEF_CheckpointComponent> s_aInstances = new array<EEF_CheckpointComponent>();
+	//! Every checkpoint on this machine, server and clients, so the detainee actions can find the transport on a client.
+	protected static ref array<EEF_CheckpointComponent> s_aAllInstances = new array<EEF_CheckpointComponent>();
+	protected ref array<ref EEF_DetaineeLoad> m_aLoads = new array<ref EEF_DetaineeLoad>();	//! Detainees walking to / boarding the transport
+	protected IEntity m_Transport;											//! The detainee transport, once found by name
+	protected bool m_bTransportMissingLogged;
 	protected ref array<IEntity> m_aStandingCrew = new array<IEntity>();	//! Detainees a player told to stand up (so a move does not sit them back down)
 	protected ref SCR_AIAnimation_Sitting m_SitAnimation;	//! Vanilla sit-on-the-ground loiter animation for the detained crew (lazily created)
 	protected ref array<EEF_CheckpointVehicleState> m_aPassedStopLine = new array<EEF_CheckpointVehicleState>();	//! Cleared cars that just drove past the stop line (processed after each physics step)
@@ -483,6 +513,9 @@ class EEF_CheckpointComponent : ScriptComponent
 	{
 		super.OnPostInit(owner);
 
+		if (s_aAllInstances.Find(this) == -1)
+			s_aAllInstances.Insert(this);
+
 		if (!Replication.IsServer())
 			return;
 
@@ -497,6 +530,7 @@ class EEF_CheckpointComponent : ScriptComponent
 	override void OnDelete(IEntity owner)
 	{
 		s_aInstances.RemoveItem(this);
+		s_aAllInstances.RemoveItem(this);
 		super.OnDelete(owner);
 	}
 
@@ -718,7 +752,7 @@ class EEF_CheckpointComponent : ScriptComponent
 		}
 
 		bool hasContraband = false;
-		if (m_fContrabandChance > 0 && CanRollContraband(vehicle))
+		if (m_fContrabandChance > 0 && CanRollContraband(vehicle, occupants))
 			hasContraband = Math.RandomFloat(0, 1) < m_fContrabandChance;
 
 		float now = GetWorldTimeSeconds();
@@ -1252,8 +1286,41 @@ class EEF_CheckpointComponent : ScriptComponent
 
 					ActivateRecruitedCrew(state);
 
-					// Parked at the roadside with its crew out: remove it after the configured time.
-					if (m_fDetainedLifetime > 0 && now - state.m_fStateEnterTime > m_fDetainedLifetime)
+					// Parked at the roadside with its crew out: remove it after the configured time. With a detainee
+					// transport the time only starts once the whole crew is in the truck (or dead): until then the
+					// car keeps its bay and the crew stay to be loaded.
+					float lifeStart = state.m_fStateEnterTime;
+					if (HasTransport() && state.m_bParked && !state.m_bPlayerClaimed && !state.m_bHostile)
+					{
+						if (CountCrewAwaitingTransport(state) > 0)
+						{
+							state.m_fAllLoadedTime = -1;
+							lifeStart = -1;
+
+							// Contraband crews can still turn hostile while they wait or walk to the truck.
+							if (m_fDetaineeHostileInterval > 0 && state.m_bHasContraband)
+							{
+								if (state.m_fNextHostileRoll <= 0)
+									state.m_fNextHostileRoll = now + m_fDetaineeHostileInterval;
+								else if (now >= state.m_fNextHostileRoll)
+								{
+									state.m_fNextHostileRoll = now + m_fDetaineeHostileInterval;
+									RollHostile(state, false, true);
+								}
+							}
+						}
+						else
+						{
+							if (state.m_fAllLoadedTime < 0)
+							{
+								state.m_fAllLoadedTime = now;
+								DebugLog("Detained crew all in the truck (or gone) - the car will be removed after the detained lifetime.");
+							}
+							lifeStart = state.m_fAllLoadedTime;
+						}
+					}
+
+					if (m_fDetainedLifetime > 0 && lifeStart >= 0 && now - lifeStart > m_fDetainedLifetime)
 					{
 						if (state.m_bPlayerClaimed)
 						{
@@ -1791,7 +1858,7 @@ class EEF_CheckpointComponent : ScriptComponent
 
 	//! True if this new vehicle may be rolled for contraband: it has an inventory to hold the cargo, at
 	//! least one detain bay is free, and the contraband cars already on the road would not fill every free bay.
-	protected bool CanRollContraband(IEntity vehicle)
+	protected bool CanRollContraband(IEntity vehicle, int occupants)
 	{
 		if (!vehicle || !vehicle.FindComponent(SCR_UniversalInventoryStorageComponent))
 		{
@@ -1811,6 +1878,17 @@ class EEF_CheckpointComponent : ScriptComponent
 		{
 			DebugLog(string.Format("Contraband skipped: %1 contraband car(s) already on the road for %2 free bay(s).", pending, freeBays));
 			return false;
+		}
+
+		// Detainee transport: the truck's back must have room for this crew on top of everyone already promised a seat.
+		if (HasTransport())
+		{
+			int spare = GetTransportSpareSeats();
+			if (spare < occupants)
+			{
+				DebugLog(string.Format("Contraband skipped: the detainee transport has %1 spare back seat(s) for a crew of %2.", spare, occupants));
+				return false;
+			}
 		}
 
 		return true;
@@ -2437,17 +2515,27 @@ class EEF_CheckpointComponent : ScriptComponent
 	//! True while the car can still turn hostile (on the road, in the lane, nothing else decided for it).
 	protected bool CanTurnHostile(EEF_CheckpointVehicleState state)
 	{
-		if (!state || !state.m_Vehicle || !state.m_OccupantGroup)
+		if (!state || !state.m_Vehicle)
+			return false;
+
+		// With a detainee transport the crew can turn at any time until the last of them is in the truck, so a
+		// walking crew member may have left the occupant group (see LoadDetainee).
+		bool transport = HasTransport();
+		if (!state.m_OccupantGroup && !transport)
 			return false;
 
 		// A detain order does NOT rule it out: the crew can still turn while pulling over, parked, or climbing
-		// out - right up to the moment the first one sits down on the ground.
+		// out - right up to the moment the first one sits down on the ground (or, with a detainee transport,
+		// until the last one is in the truck).
 		// Only contraband cars have a reason to fight.
 		if (!state.m_bHasContraband)
 			return false;
 
 		if (!state.m_bSeated || state.m_bHostile || state.m_bHostilePending || state.m_bDriverDown || state.m_bSurrendered || state.m_bFleeRequested || state.m_bFleeing
-			|| state.m_bCleared || state.m_bCrewSat || state.m_bPlayerClaimed)
+			|| state.m_bCleared || (state.m_bCrewSat && !transport) || state.m_bPlayerClaimed)
+			return false;
+
+		if (transport && state.m_bParked && CountCrewAwaitingTransport(state) == 0)
 			return false;
 
 		return state.m_eState == EEF_ECheckpointVehicleState.QUEUED
@@ -2588,8 +2676,17 @@ class EEF_CheckpointComponent : ScriptComponent
 	//! Switch each living crew member to the hostile side, arm them, and send them out one after another.
 	protected void StartHostileCrew(EEF_CheckpointVehicleState state)
 	{
-		if (!state || !state.m_OccupantGroup)
+		if (!state)
 			return;
+
+		// Crew walking to the detainee transport turn too, from wherever they are.
+		HostileLoadingCrew(state);
+
+		if (!state.m_OccupantGroup)
+		{
+			GetGame().GetCallqueue().CallLater(HostileSettleCar, 3500, false, state);
+			return;
+		}
 
 		ClearWaypoints(state.m_OccupantGroup);
 
@@ -2606,7 +2703,17 @@ class EEF_CheckpointComponent : ScriptComponent
 				continue;
 
 			IEntity character = agent.GetControlledEntity();
-			state.m_aCrew.Insert(character);
+			if (state.m_aCrew.Find(character) == -1)
+				state.m_aCrew.Insert(character);
+
+			// A detainee sitting on the ground gets up first.
+			if (!IsInAnyCompartment(character))
+			{
+				if (!m_SitAnimation)
+					m_SitAnimation = new SCR_AIAnimation_Sitting();
+				m_SitAnimation.StopAnimation(character, true);
+				m_aStandingCrew.RemoveItem(character);
+			}
 
 			SetCharacterFaction(character, state.m_HostileFaction);
 			ArmCharacter(character, state.m_HostileFaction);
@@ -2976,6 +3083,7 @@ class EEF_CheckpointComponent : ScriptComponent
 	static const int CREW_COMMAND_TO_ROADSIDE = 1;		//! Back to the sitting spot beside the road
 	static const int CREW_COMMAND_RECRUIT = 5;			//! Swap sides and take into the player squad (the vanilla commanding menu then works on them)
 	static const int CREW_COMMAND_DROP = 6;				//! Remove from the squad and delete the unit
+	static const int CREW_COMMAND_LOAD = 7;				//! Walk to the detainee transport and get in the back
 
 	//! Called by the detainee actions on the server. True if the character is a detained crew member here.
 	static bool DirectCrewEntity(IEntity character, int command, IEntity user)
@@ -3274,6 +3382,12 @@ class EEF_CheckpointComponent : ScriptComponent
 			return;
 		}
 
+		if (command == CREW_COMMAND_LOAD)
+		{
+			LoadDetainee(state, character);
+			return;
+		}
+
 		if (command == CREW_COMMAND_TOGGLE_SIT)
 		{
 			bool standing = m_aStandingCrew.Find(character) != -1;
@@ -3302,6 +3416,572 @@ class EEF_CheckpointComponent : ScriptComponent
 			m_SitAnimation.StopAnimation(character, true);
 			GetGame().GetCallqueue().CallLater(SitCrewMember, 700, false, state, character, index, total, 0);
 			DebugLog("Detainee ordered back to the roadside.");
+		}
+	}
+
+	//------------------------------------------------------------------------------------------------
+	// DETAINEE TRANSPORT
+	//
+	// A named vehicle (m_sTransportVehicleName) that detainees are loaded into. A player looks at a detained
+	// crew member and uses "Get in the truck": the unit stands up, leaves the car's occupant group for a one-man
+	// group of its own, walks to the back of the truck on a move waypoint, then gets into a back seat reserved
+	// for it. Once in, its AI is switched off so it stays put. Contraband cars only spawn while the back has room
+	// for their crew (see GetTransportSpareSeats).
+	//------------------------------------------------------------------------------------------------
+
+	protected const float TRANSPORT_BOARD_DISTANCE = 3.0;	//! Metres from the tailgate at which the get-in order is given
+	protected const float TRANSPORT_WALK_TIMEOUT = 40.0;		//! Seconds of walking before the get-in order is given anyway
+	protected const float TRANSPORT_GETIN_TIMEOUT = 8.0;		//! Seconds a get-in may take before it is retried as a teleport
+	protected const int TRANSPORT_GETIN_TRIES = 3;
+	protected const int TRANSPORT_WALK_RETRIES = 1;			//! Walk re-issues for a unit stuck far from the truck before it is placed in its seat			//! Teleport retries before the unit gives up and sits down again
+
+	protected bool HasTransport()
+	{
+		return !m_sTransportVehicleName.IsEmpty();
+	}
+
+	//! The transport entity, found by name (cached). Null if the setting is empty or no such entity exists.
+	protected IEntity GetTransport()
+	{
+		if (!HasTransport())
+			return null;
+
+		if (!m_Transport)
+		{
+			m_Transport = GetGame().GetWorld().FindEntityByName(m_sTransportVehicleName);
+			if (!m_Transport && !m_bTransportMissingLogged)
+			{
+				m_bTransportMissingLogged = true;
+				Print(string.Format("[EEF Checkpoint] Detainee transport '%1' not found in the world - no contraband will spawn and detainees cannot be loaded.", m_sTransportVehicleName), LogLevel.WARNING);
+			}
+		}
+		return m_Transport;
+	}
+
+	//! The transport of the first checkpoint on this machine that has one (server or client). Used by the detainee actions.
+	static IEntity FindDetaineeTransport()
+	{
+		foreach (EEF_CheckpointComponent checkpoint : s_aAllInstances)
+		{
+			if (!checkpoint || checkpoint.m_sTransportVehicleName.IsEmpty())
+				continue;
+
+			IEntity transport = GetGame().GetWorld().FindEntityByName(checkpoint.m_sTransportVehicleName);
+			if (transport)
+				return transport;
+		}
+		return null;
+	}
+
+	//! The transport's back seats: cargo seats that belong to an attached cargo body (a Ural's bed), not the
+	//! vehicle itself (its cab). A vehicle without a separate body uses all its cargo seats.
+	static void GetTransportBackSeats(IEntity transport, notnull array<BaseCompartmentSlot> outSeats)
+	{
+		outSeats.Clear();
+		if (!transport)
+			return;
+
+		array<BaseCompartmentSlot> all = {};
+		array<BaseCompartmentSlot> found = {};
+
+		SCR_BaseCompartmentManagerComponent mainMgr = SCR_BaseCompartmentManagerComponent.Cast(transport.FindComponent(SCR_BaseCompartmentManagerComponent));
+		if (mainMgr)
+		{
+			mainMgr.GetCompartments(found);
+			all.InsertAll(found);
+		}
+
+		// Seats registered by attached parts may only be listed on the part itself.
+		IEntity child = transport.GetChildren();
+		while (child)
+		{
+			SCR_BaseCompartmentManagerComponent childMgr = SCR_BaseCompartmentManagerComponent.Cast(child.FindComponent(SCR_BaseCompartmentManagerComponent));
+			if (childMgr)
+			{
+				found.Clear();
+				childMgr.GetCompartments(found);
+				foreach (BaseCompartmentSlot slot : found)
+				{
+					if (slot && all.Find(slot) == -1)
+						all.Insert(slot);
+				}
+			}
+			child = child.GetSibling();
+		}
+
+		array<BaseCompartmentSlot> cargo = {};
+		foreach (BaseCompartmentSlot seat : all)
+		{
+			if (!seat || seat.GetType() != ECompartmentType.CARGO)
+				continue;
+
+			cargo.Insert(seat);
+			if (seat.GetOwner() != transport)
+				outSeats.Insert(seat);
+		}
+
+		if (outSeats.IsEmpty())
+			outSeats.InsertAll(cargo);
+	}
+
+	//! Empty back seats in the transport (anyone sitting there, player or AI, takes a seat).
+	static int CountFreeBackSeats(IEntity transport)
+	{
+		array<BaseCompartmentSlot> seats = {};
+		GetTransportBackSeats(transport, seats);
+
+		int free = 0;
+		foreach (BaseCompartmentSlot seat : seats)
+		{
+			if (!seat.GetOccupant())
+				free++;
+		}
+		return free;
+	}
+
+	protected bool IsSeatReserved(BaseCompartmentSlot seat)
+	{
+		foreach (EEF_DetaineeLoad load : m_aLoads)
+		{
+			if (load && load.m_Slot == seat)
+				return true;
+		}
+		return false;
+	}
+
+	//! A free back seat nobody is walking to, or null.
+	protected BaseCompartmentSlot PickFreeBackSeat(IEntity transport)
+	{
+		array<BaseCompartmentSlot> seats = {};
+		GetTransportBackSeats(transport, seats);
+
+		foreach (BaseCompartmentSlot seat : seats)
+		{
+			if (!seat.GetOccupant() && !IsSeatReserved(seat))
+				return seat;
+		}
+		return null;
+	}
+
+	protected EEF_DetaineeLoad FindLoad(IEntity character)
+	{
+		foreach (EEF_DetaineeLoad load : m_aLoads)
+		{
+			if (load && load.m_Character == character)
+				return load;
+		}
+		return null;
+	}
+
+	//! Crew of this car still to go into the truck: living members of the car's group (in the car, or out beside
+	//! it) and living crew that got out but left the group (walking to the truck, or sat down again after a failed
+	//! boarding), less anyone already inside the transport.
+	protected void GetCrewAwaitingTransport(EEF_CheckpointVehicleState state, notnull array<IEntity> outCrew)
+	{
+		outCrew.Clear();
+		IEntity transport = GetTransport();
+
+		if (state.m_OccupantGroup)
+		{
+			array<AIAgent> agents = {};
+			state.m_OccupantGroup.GetAgents(agents);
+			foreach (AIAgent agent : agents)
+			{
+				if (!agent)
+					continue;
+				IEntity member = agent.GetControlledEntity();
+				if (IsCharacterAlive(member) && outCrew.Find(member) == -1 && !(transport && IsCrewInsideVehicle(member, transport)))
+					outCrew.Insert(member);
+			}
+		}
+
+		foreach (IEntity crew : state.m_aCrew)
+		{
+			if (IsCharacterAlive(crew) && outCrew.Find(crew) == -1 && !(transport && IsCrewInsideVehicle(crew, transport)))
+				outCrew.Insert(crew);
+		}
+	}
+
+	protected int CountCrewAwaitingTransport(EEF_CheckpointVehicleState state)
+	{
+		array<IEntity> crew = {};
+		GetCrewAwaitingTransport(state, crew);
+		return crew.Count();
+	}
+
+	//! Back seats still free once everyone already promised one is in: crews of detained cars not yet loaded, and
+	//! crews of contraband cars on the road that may still be detained. Seats reserved by walking detainees are
+	//! already taken out of the free count. Negative if the truck is over-promised.
+	protected int GetTransportSpareSeats()
+	{
+		IEntity transport = GetTransport();
+		if (!transport)
+			return 0;
+
+		array<BaseCompartmentSlot> seats = {};
+		GetTransportBackSeats(transport, seats);
+
+		int free = 0;
+		foreach (BaseCompartmentSlot seat : seats)
+		{
+			if (!seat.GetOccupant() && !IsSeatReserved(seat))
+				free++;
+		}
+
+		int promised = 0;
+		array<IEntity> crew = {};
+		foreach (EEF_CheckpointVehicleState state : m_aVehicles)
+		{
+			if (!state || state.m_bHostile || state.m_bPlayerClaimed || state.m_bFleeRequested || state.m_bFleeing)
+				continue;
+
+			bool detained = state.m_bDetainRequested;
+			bool pendingContraband = state.m_bHasContraband && !state.m_bCleared
+				&& state.m_eState != EEF_ECheckpointVehicleState.DEPARTING && state.m_eState != EEF_ECheckpointVehicleState.DESPAWNED;
+			if (!detained && !pendingContraband)
+				continue;
+
+			// Crew walking to the truck already hold a reserved seat (not in the free count), so leave them out.
+			GetCrewAwaitingTransport(state, crew);
+			foreach (IEntity member : crew)
+			{
+				if (!FindLoad(member))
+					promised++;
+			}
+		}
+
+		return free - promised;
+	}
+
+	//! Where a detainee walks to: just behind the truck's tailgate, on the ground.
+	protected vector GetTransportBoardPoint(IEntity transport)
+	{
+		vector mins, maxs;
+		transport.GetBounds(mins, maxs);
+		vector point = transport.CoordToParent(Vector(0, 0, mins[2] - 1.5));
+		point[1] = GetGame().GetWorld().GetSurfaceY(point[0], point[2]);
+		return point;
+	}
+
+	//! "Get in the truck": send one detained crew member to a free back seat of the transport.
+	protected void LoadDetainee(EEF_CheckpointVehicleState state, IEntity character)
+	{
+		if (!state || !character || !IsCharacterAlive(character) || state.m_bHostile)
+			return;
+
+		if (!HasTransport())
+		{
+			DebugLog("Get in the truck: this checkpoint has no detainee transport set.");
+			return;
+		}
+
+		IEntity transport = GetTransport();
+		if (!transport)
+			return;
+
+		if (IsSeatedInTransport(character, null))
+			return;
+
+		// Already on the way: the player asked again, so re-issue the order (a unit that got stuck tries again).
+		EEF_DetaineeLoad existing = FindLoad(character);
+		if (existing)
+		{
+			ReissueLoad(existing, "a player gave the order again");
+			return;
+		}
+
+		BaseCompartmentSlot seat = PickFreeBackSeat(transport);
+		if (!seat)
+		{
+			DebugLog("Get in the truck: no free back seat - the detainee stays put.");
+			return;
+		}
+
+		// A one-man group of its own, so this unit alone gets the move order.
+		SCR_AIGroup group = SCR_AIGroup.Cast(SpawnPrefabFacing(OCCUPANT_GROUP_PREFAB, character.GetOrigin(), transport.GetOrigin()));
+		if (!group)
+		{
+			DebugLog("Get in the truck: could not create a group for the detainee.");
+			return;
+		}
+
+		if (!m_SitAnimation)
+			m_SitAnimation = new SCR_AIAnimation_Sitting();
+		m_SitAnimation.StopAnimation(character, true);
+		m_aStandingCrew.RemoveItem(character);
+
+		// Out of whatever group they are in (the car's crew group, or the group of an earlier boarding that failed).
+		AIControlComponent control = AIControlComponent.Cast(character.FindComponent(AIControlComponent));
+		AIAgent agent;
+		if (control)
+			agent = control.GetControlAIAgent();
+		if (!agent)
+		{
+			DebugLog("Get in the truck: the detainee has no AI agent - cancelled.");
+			SCR_EntityHelper.DeleteEntityAndChildren(group);
+			return;
+		}
+
+		AIGroup oldGroup = agent.GetParentGroup();
+		if (oldGroup)
+			oldGroup.RemoveAgent(agent);
+
+		if (!group.AddAIEntityToGroup(character) || agent.GetParentGroup() != group)
+		{
+			DebugLog("Get in the truck: the detainee could not join their new group - cancelled.");
+			if (oldGroup && !agent.GetParentGroup())
+				oldGroup.AddAgent(agent);
+			SCR_EntityHelper.DeleteEntityAndChildren(group);
+			return;
+		}
+
+		if (state.m_aCrew.Find(character) == -1)
+			state.m_aCrew.Insert(character);
+
+		EEF_DetaineeLoad load = new EEF_DetaineeLoad();
+		load.m_Character = character;
+		load.m_State = state;
+		load.m_Group = group;
+		load.m_Slot = seat;
+		load.m_fStartTime = GetWorldTimeSeconds();
+		m_aLoads.Insert(load);
+
+		AssignMoveWaypoint(group, GetTransportBoardPoint(transport), 1.5, true);
+		DebugLog(string.Format("Detainee sent to the truck (%1 m away).", vector.Distance(character.GetOrigin(), transport.GetOrigin())));
+
+		GetGame().GetCallqueue().CallLater(LoadTick, 1000, false, load, load.m_iTickGen);
+	}
+
+	//! Once a second while a detainee is on the way: give the get-in order at the tailgate, notice when they are in.
+	protected void LoadTick(EEF_DetaineeLoad load, int gen)
+	{
+		if (!load || m_aLoads.Find(load) == -1 || gen != load.m_iTickGen)
+			return;
+
+		IEntity character = load.m_Character;
+		IEntity transport = GetTransport();
+		if (!character || !IsCharacterAlive(character) || !transport)
+		{
+			DebugLog("Detainee on the way to the truck is dead or gone - seat freed.");
+			m_aLoads.RemoveItem(load);
+			return;
+		}
+
+		SCR_CompartmentAccessComponent access = SCR_CompartmentAccessComponent.Cast(character.FindComponent(SCR_CompartmentAccessComponent));
+
+		// Really sitting in the truck (not merely given the seat at the start of a get-in): switch the AI off so
+		// they stay there. Counting a unit that had only started to get in froze it wherever it stood.
+		if (IsSeatedInTransport(character, load.m_Slot))
+		{
+			if (load.m_Group)
+				ClearWaypoints(load.m_Group);
+
+			AIControlComponent control = AIControlComponent.Cast(character.FindComponent(AIControlComponent));
+			if (control && control.GetControlAIAgent())
+				control.GetControlAIAgent().DeactivateAI();
+
+			if (load.m_State)
+				load.m_State.m_aCrew.RemoveItem(character);
+
+			m_aLoads.RemoveItem(load);
+			DebugLog(string.Format("Detainee is in the truck. Free back seats left: %1.", CountFreeBackSeats(transport)));
+			return;
+		}
+
+		float now = GetWorldTimeSeconds();
+
+		// Someone (a player) took the reserved seat in the meantime: pick another.
+		BaseCompartmentSlot seat = load.m_Slot;
+		if (!seat || (seat.GetOccupant() && seat.GetOccupant() != character))
+		{
+			load.m_Slot = null;
+			seat = PickFreeBackSeat(transport);
+			if (!seat)
+			{
+				DebugLog("Detainee reached for a back seat but the truck is full - they sit down where they are.");
+				AbandonLoad(load);
+				return;
+			}
+			load.m_Slot = seat;
+			load.m_fGetInTime = -1;
+		}
+
+		if (load.m_fGetInTime < 0)
+		{
+			float distance = vector.Distance(character.GetOrigin(), GetTransportBoardPoint(transport));
+			bool timedOut = now - load.m_fStartTime > TRANSPORT_WALK_TIMEOUT;
+
+			// Stuck well short of the truck: send them again once, then place them in the seat.
+			if (timedOut && distance > TRANSPORT_BOARD_DISTANCE * 2 && load.m_iWalkRetries < TRANSPORT_WALK_RETRIES)
+			{
+				load.m_iWalkRetries++;
+				ReissueLoad(load, string.Format("stuck %1 m from the truck after %2 s", distance, TRANSPORT_WALK_TIMEOUT));
+				return;
+			}
+
+			if (distance <= TRANSPORT_BOARD_DISTANCE || timedOut)
+			{
+				if (load.m_Group)
+					ClearWaypoints(load.m_Group);
+
+				// At the tailgate: climb in. Still far off after every retry: placed straight in the seat.
+				bool animated = false;
+				if (access && distance <= TRANSPORT_BOARD_DISTANCE * 2)
+				{
+					int door = -1;
+					array<int> doors = {};
+					if (seat.GetAvailableDoorIndices(doors) > 0)
+						door = doors[0];
+					animated = access.GetInVehicle(seat.GetOwner(), seat, false, door, ECloseDoorAfterActions.INVALID, false);
+				}
+				if (!animated && access)
+					access.GetInVehicle(seat.GetOwner(), seat, true, -1, ECloseDoorAfterActions.INVALID, false);
+
+				load.m_fGetInTime = now;
+				DebugLog(string.Format("Detainee at the truck (%1 m from the tailgate) - getting in (animated: %2).", distance, animated));
+			}
+		}
+		else if (now - load.m_fGetInTime > TRANSPORT_GETIN_TIMEOUT)
+		{
+			load.m_iGetInTries++;
+			if (load.m_iGetInTries > TRANSPORT_GETIN_TRIES)
+			{
+				DebugLog("Detainee could not get into the truck - they sit down where they are.");
+				AbandonLoad(load);
+				return;
+			}
+
+			DebugLog(string.Format("Detainee still not in the truck - placing them in their seat (try %1 of %2).", load.m_iGetInTries, TRANSPORT_GETIN_TRIES));
+			if (access)
+				access.GetInVehicle(seat.GetOwner(), seat, true, -1, ECloseDoorAfterActions.INVALID, false);
+			load.m_fGetInTime = now;
+		}
+
+		GetGame().GetCallqueue().CallLater(LoadTick, 1000, false, load, gen);
+	}
+
+	//! True once the character actually sits in a seat of the transport (the given seat, or any if null) and has
+	//! finished getting in. A get-in assigns the seat at its start, so the seat alone is not proof.
+	protected bool IsSeatedInTransport(IEntity character, BaseCompartmentSlot seat)
+	{
+		IEntity transport = GetTransport();
+		if (!character || !transport)
+			return false;
+
+		SCR_CompartmentAccessComponent access = SCR_CompartmentAccessComponent.Cast(character.FindComponent(SCR_CompartmentAccessComponent));
+		if (!access || !access.GetCompartment() || access.IsGettingIn())
+			return false;
+
+		if (seat && access.GetCompartment() == seat)
+			return true;
+
+		return IsCrewInsideVehicle(character, transport);
+	}
+
+	//! Send a detainee on the way again: cancel any half-finished get-in, wake the AI and give a fresh walk order.
+	protected void ReissueLoad(EEF_DetaineeLoad load, string reason)
+	{
+		if (!load || !load.m_Character)
+			return;
+
+		IEntity transport = GetTransport();
+		if (!transport)
+			return;
+
+		SCR_CompartmentAccessComponent access = SCR_CompartmentAccessComponent.Cast(load.m_Character.FindComponent(SCR_CompartmentAccessComponent));
+		if (access && (access.IsGettingIn() || access.GetCompartment()))
+			access.GetOutVehicle(EGetOutType.TELEPORT, -1, ECloseDoorAfterActions.INVALID, false);
+
+		if (!m_SitAnimation)
+			m_SitAnimation = new SCR_AIAnimation_Sitting();
+		m_SitAnimation.StopAnimation(load.m_Character, true);
+		m_aStandingCrew.RemoveItem(load.m_Character);
+
+		AIControlComponent control = AIControlComponent.Cast(load.m_Character.FindComponent(AIControlComponent));
+		if (control && control.GetControlAIAgent())
+			control.GetControlAIAgent().ActivateAI();
+
+		if (load.m_Group)
+		{
+			ClearWaypoints(load.m_Group);
+			AssignMoveWaypoint(load.m_Group, GetTransportBoardPoint(transport), 1.5, true);
+		}
+
+		load.m_fStartTime = GetWorldTimeSeconds();
+		load.m_fGetInTime = -1;
+		load.m_iGetInTries = 0;
+
+		DebugLog(string.Format("Detainee sent to the truck again (%1) - %2 m away.", reason, vector.Distance(load.m_Character.GetOrigin(), GetTransportBoardPoint(transport))));
+
+		// A fresh tick; the one already pending for this unit sees the new generation and stops.
+		load.m_iTickGen++;
+		GetGame().GetCallqueue().CallLater(LoadTick, 1000, false, load, load.m_iTickGen);
+	}
+
+	//! The detainee could not be loaded: they sit down where they stand and can be sent again.
+	protected void AbandonLoad(EEF_DetaineeLoad load)
+	{
+		m_aLoads.RemoveItem(load);
+		if (!load.m_Character)
+			return;
+
+		if (load.m_Group)
+			ClearWaypoints(load.m_Group);
+
+		AIControlComponent control = AIControlComponent.Cast(load.m_Character.FindComponent(AIControlComponent));
+		if (control && control.GetControlAIAgent())
+			control.GetControlAIAgent().DeactivateAI();
+
+		vector transform[4];
+		load.m_Character.GetWorldTransform(transform);
+		if (!m_SitAnimation)
+			m_SitAnimation = new SCR_AIAnimation_Sitting();
+		m_SitAnimation.StartAnimation(load.m_Character, transform);
+	}
+
+	//! The car's crew turned hostile: crew who left the car's group (walking to the truck, or sat down again after a
+	//! failed boarding) turn too and head for the checkpoint. Anyone already in a seat stays put.
+	protected void HostileLoadingCrew(EEF_CheckpointVehicleState state)
+	{
+		for (int i = m_aLoads.Count() - 1; i >= 0; i--)
+		{
+			if (!m_aLoads[i] || m_aLoads[i].m_State == state)
+				m_aLoads.Remove(i);
+		}
+
+		array<IEntity> crew = {};
+		crew.InsertAll(state.m_aCrew);
+		foreach (IEntity character : crew)
+		{
+			if (!IsCharacterAlive(character) || IsInAnyCompartment(character))
+				continue;
+
+			AIControlComponent control = AIControlComponent.Cast(character.FindComponent(AIControlComponent));
+			if (!control || !control.GetControlAIAgent())
+				continue;
+
+			AIAgent agent = control.GetControlAIAgent();
+			SCR_AIGroup group = SCR_AIGroup.Cast(agent.GetParentGroup());
+			if (group && group == state.m_OccupantGroup)
+				continue;	// still in the car's group: StartHostileCrew handles them
+
+			if (!m_SitAnimation)
+				m_SitAnimation = new SCR_AIAnimation_Sitting();
+			m_SitAnimation.StopAnimation(character, true);
+			m_aStandingCrew.RemoveItem(character);
+
+			SetCharacterFaction(character, state.m_HostileFaction);
+			ArmCharacter(character, state.m_HostileFaction);
+
+			if (group)
+			{
+				ClearWaypoints(group);
+				group.SetFaction(state.m_HostileFaction);
+				AssignMoveWaypoint(group, GetOwner().GetOrigin(), 15);
+			}
+
+			agent.ActivateAI();
+			DebugLog("A detainee out of the car's group (on the way to the truck) turns hostile.");
 		}
 	}
 
@@ -6383,7 +7063,8 @@ class EEF_CheckpointComponent : ScriptComponent
 	//! Clear the group's current waypoints and give it a single move waypoint at targetPos.
 	//! A member in the driver seat makes the group drive the vehicle there. completionRadius < 0
 	//! falls back to the general m_fWaypointCompletionRadius.
-	protected void AssignMoveWaypoint(SCR_AIGroup group, vector targetPos, float completionRadius = -1)
+	//! walk = characters on foot walk to it instead of running (vanilla group movement-speed setting on the waypoint).
+	protected void AssignMoveWaypoint(SCR_AIGroup group, vector targetPos, float completionRadius = -1, bool walk = false)
 	{
 		if (!group)
 			return;
@@ -6420,6 +7101,11 @@ class EEF_CheckpointComponent : ScriptComponent
 
 		// (No waypoint movement-speed setting any more: it only governs characters on foot, not a car's
 		// driver. Vehicle speed is set with the cruise speed - see ApplyCruiseSpeed.)
+		// Settings must be on the waypoint before it is added to the group.
+		SCR_AIWaypoint scrWaypoint = SCR_AIWaypoint.Cast(waypoint);
+		if (walk && scrWaypoint)
+			scrWaypoint.AddSetting(SCR_AIGroupCharactersMovementSpeedSetting.Create(SCR_EAISettingOrigin.WAYPOINT, EMovementType.WALK));
+
 		waypoint.SetOrigin(targetPos);
 		group.AddWaypoint(waypoint);
 	}
@@ -6512,6 +7198,14 @@ class EEF_CheckpointComponent : ScriptComponent
 				SCR_EntityHelper.DeleteEntityAndChildren(crewMember);
 		}
 
+		// Never delete a car with a player in it (deleting it took the player with it): the checkpoint lets go of
+		// the car instead and it stays in the world.
+		if (state.m_Vehicle && HasPlayerInVehicle(state.m_Vehicle))
+		{
+			DebugLog("A player is in this car - it is left in the world instead of being removed.");
+			state.m_Vehicle = null;
+		}
+
 		if (state.m_Vehicle)
 			SCR_EntityHelper.DeleteEntityAndChildren(state.m_Vehicle);
 
@@ -6520,6 +7214,43 @@ class EEF_CheckpointComponent : ScriptComponent
 
 		state.m_Vehicle = null;
 		state.m_OccupantGroup = null;
+	}
+
+	//! True if any seat of the vehicle (including seats on attached parts) holds a player-controlled character.
+	protected bool HasPlayerInVehicle(IEntity vehicle)
+	{
+		if (!vehicle)
+			return false;
+
+		PlayerManager playerManager = GetGame().GetPlayerManager();
+		array<BaseCompartmentSlot> slots = {};
+
+		SCR_BaseCompartmentManagerComponent compMgr = SCR_BaseCompartmentManagerComponent.Cast(vehicle.FindComponent(SCR_BaseCompartmentManagerComponent));
+		if (compMgr)
+			compMgr.GetCompartments(slots);
+
+		IEntity child = vehicle.GetChildren();
+		while (child)
+		{
+			SCR_BaseCompartmentManagerComponent childMgr = SCR_BaseCompartmentManagerComponent.Cast(child.FindComponent(SCR_BaseCompartmentManagerComponent));
+			if (childMgr)
+			{
+				array<BaseCompartmentSlot> childSlots = {};
+				childMgr.GetCompartments(childSlots);
+				slots.InsertAll(childSlots);
+			}
+			child = child.GetSibling();
+		}
+
+		foreach (BaseCompartmentSlot slot : slots)
+		{
+			IEntity occupant;
+			if (slot)
+				occupant = slot.GetOccupant();
+			if (occupant && playerManager.GetPlayerIdFromControlledEntity(occupant) > 0)
+				return true;
+		}
+		return false;
 	}
 
 	//! True if the character is in one of the vehicle's seats or sits anywhere under it in the entity hierarchy.

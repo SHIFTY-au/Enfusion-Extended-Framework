@@ -88,6 +88,12 @@ class EEF_HunterSpawnerComponent : SCR_BaseGameModeComponent
 	[Attribute("60.0", UIWidgets.EditBox, "Half-angle in degrees of hemisphere cone. 90 = full half, 45 = tighter cone.")]
 	protected float m_fHemisphereAngle;
 
+	[Attribute("", UIWidgets.EditBox, "Optional. With Forward To set as well, 'ahead' for the hemisphere is the fixed direction from this named entity to Forward To, instead of the players' movement.")]
+	protected string m_sForwardFromEntityName;
+
+	[Attribute("", UIWidgets.EditBox, "Optional. Named entity that 'ahead' points towards (e.g. the players' rally point). Used only with Forward From.")]
+	protected string m_sForwardToEntityName;
+
 	// --------------------------------------------------------
 	// Waypoint settings
 	// --------------------------------------------------------
@@ -273,7 +279,7 @@ class EEF_HunterSpawnerComponent : SCR_BaseGameModeComponent
 			return;
 
 		vector spawnCenterpoint = GetSpawnCenterpoint();
-		vector movementVec = m_Tracker.GetMovementVector();
+		vector movementVec = GetForwardVector();
 
 		EEF_EHemisphereMode modeThisCycle = m_eHemisphereMode;
 		if (m_eHemisphereMode == EEF_EHemisphereMode.RANDOM)
@@ -328,6 +334,32 @@ class EEF_HunterSpawnerComponent : SCR_BaseGameModeComponent
 		}
 
 		DebugLog(string.Format("Spawned group at %1. Active groups: %2", spawnPoint, m_aActiveGroups.Count()));
+	}
+
+	// --------------------------------------------------------
+	// Direction treated as "ahead" for hemisphere filtering.
+	// Fixed (Forward From -> Forward To, flattened) when both
+	// names are set and found; otherwise the players' movement.
+	// --------------------------------------------------------
+	protected vector GetForwardVector()
+	{
+		if (!m_sForwardFromEntityName.IsEmpty() && !m_sForwardToEntityName.IsEmpty())
+		{
+			IEntity from = GetGame().GetWorld().FindEntityByName(m_sForwardFromEntityName);
+			IEntity to = GetGame().GetWorld().FindEntityByName(m_sForwardToEntityName);
+			if (from && to)
+			{
+				vector dir = to.GetOrigin() - from.GetOrigin();
+				dir[1] = 0;
+				if (dir.LengthSq() > 0.01)
+					return dir.Normalized();
+			}
+
+			DebugLog(string.Format("WARNING: Forward entities '%1' -> '%2' not found. Using player movement.",
+				m_sForwardFromEntityName, m_sForwardToEntityName));
+		}
+
+		return m_Tracker.GetMovementVector();
 	}
 
 	// --------------------------------------------------------
